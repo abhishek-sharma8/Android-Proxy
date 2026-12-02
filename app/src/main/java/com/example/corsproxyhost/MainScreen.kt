@@ -111,6 +111,19 @@ fun MainScreen(settings: AppSettings, resumeTick: Int) {
     var fwdPass by remember { mutableStateOf(settings.fwdPass) }
     var fwdPassVisible by remember { mutableStateOf(false) }
 
+    var tsEnabled by remember { mutableStateOf(settings.tsEnabled) }
+    var tsHostname by remember { mutableStateOf(settings.tsHostname) }
+    var tsAuthKey by remember { mutableStateOf(settings.tsAuthKey) }
+    var tsKeyVisible by remember { mutableStateOf(false) }
+    val tsStatus by ProxyHub.tailscale.collectAsState()
+
+    // The auth key is only needed to register the node; erase it once the node is online.
+    LaunchedEffect(tsStatus) {
+        if (tsStatus is TailscaleStatus.Running && tsAuthKey.isNotEmpty()) {
+            tsAuthKey = ""
+            settings.tsAuthKey = ""
+        }
+    }
     var confirmNewSecret by remember { mutableStateOf(false) }
     var editSecret by remember { mutableStateOf(false) }
     var confirmNewPassword by remember { mutableStateOf(false) }
@@ -124,7 +137,10 @@ fun MainScreen(settings: AppSettings, resumeTick: Int) {
             AppSettings.isValidUser(fwdUser) &&
             AppSettings.isValidPassword(fwdPass)
         )
-    val canStart = portValid && secretValid && fwdValid
+    val tsValid = !tsEnabled || (
+        AppSettings.isValidTsHostname(tsHostname) && AppSettings.isValidTsAuthKey(tsAuthKey)
+        )
+    val canStart = portValid && secretValid && fwdValid && tsValid
 
     // Copies the real value (never the masked one) and marks it sensitive on Android 13+.
     val copy: (String, String) -> Unit = { text, message ->
@@ -140,7 +156,7 @@ fun MainScreen(settings: AppSettings, resumeTick: Int) {
         settings.secretVisible = it
     }
 
-    val secure = (secretVisible || fwdPassVisible) && !allowScreenshots
+    val secure = (secretVisible || fwdPassVisible || tsKeyVisible) && !allowScreenshots
     val activity = context.findActivity()
     SideEffect {
         val window = activity?.window
@@ -379,6 +395,32 @@ fun MainScreen(settings: AppSettings, resumeTick: Int) {
                 passwordVisible = fwdPassVisible,
                 onTogglePasswordVisible = { fwdPassVisible = !fwdPassVisible },
                 onGeneratePassword = { confirmNewPassword = true },
+                copy = copy,
+            )
+
+            TailscaleCard(
+                active = active,
+                status = tsStatus,
+                enabled = tsEnabled,
+                onEnabledChange = {
+                    tsEnabled = it
+                    settings.tsEnabled = it
+                },
+                hostname = tsHostname,
+                onHostnameChange = {
+                    tsHostname = it
+                    settings.tsHostname = it
+                },
+                authKey = tsAuthKey,
+                onAuthKeyChange = {
+                    tsAuthKey = it
+                    settings.tsAuthKey = it
+                },
+                authKeyVisible = tsKeyVisible,
+                onToggleAuthKeyVisible = { tsKeyVisible = !tsKeyVisible },
+                secret = secret,
+                secretVisible = secretVisible,
+                fwdEnabled = fwdEnabled,
                 copy = copy,
             )
 

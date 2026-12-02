@@ -56,7 +56,6 @@ jobs:
           echo "::warning::Plan A failed, falling back to Plan B (CGO_ENABLED=0)"
           rm -f "../$JNILIBS_DIR/libcorsproxy.so"
           mkdir -p "../$JNILIBS_DIR"
-          go get golang.org/x/crypto@v0.31.0
           go mod tidy
           go build -tags plan_b -ldflags="-s -w" -o "../$JNILIBS_DIR/libcorsproxy.so" .
 

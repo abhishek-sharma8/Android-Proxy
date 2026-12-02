@@ -13,7 +13,8 @@ The APK is built **only by GitHub Actions**. No Android SDK is needed locally.
 .github/workflows/build.yml   CI: builds the Go binary, then the debug APK
 go/main.go                    the proxy (one added line: exits when its stdin closes in APP_MODE=1)
 go/fwd.go                     optional forward proxy (unmodified; compiled into the same binary)
-go/go.mod                     module corsproxy, Go 1.22
+go/go.mod                     module corsproxy, Go 1.27.4 (required by tailscale.com v1.106.3)
+go/tsfunnel.go                optional embedded Tailscale Funnel front end (enabled by TS_HOSTNAME)
 go/roots.go                   Plan B only (build tag plan_b): embedded fallback TLS roots
 app/                          Android app (package com.example.corsproxyhost)
   src/main/jniLibs/arm64-v8a/ libcorsproxy.so is written here by CI (never committed)
@@ -28,6 +29,8 @@ kept open while the proxy should run; if the app dies the pipe closes and the pr
 Environment passed to the proxy: `APP_MODE=1`, `ADDR=127.0.0.1:<port>`, `SECRET_PATH`, `ALLOW`
 (only if not empty), `DNS` (default `1.1.1.1:53`). When the forward proxy is enabled in the app, also
 `FWD_ADDR=127.0.0.1:<port>`, `FWD_USER` and `FWD_PASS` (environment only, never the command line).
+When Tailscale publishing is enabled: `TS_HOSTNAME`, `TS_STATE_DIR` (app private storage) and, if
+you entered one, `TS_AUTHKEY`.
 
 ## Push to a GitHub repo
 
@@ -112,27 +115,55 @@ link-local and CGNAT addresses.
   `curl -x http://USER:PASS@127.0.0.1:3128 https://ifconfig.me/ip` from Termux or `adb shell`.
 - To reach it from elsewhere you need a separate tunnel that supports CONNECT; the app has none.
 
-### Using the forward proxy from a browser with no client install (Tailscale Funnel)
+### Publishing both proxies on the internet with Tailscale Funnel (nothing to install on clients)
 
-Cloudflare's HTTP routes cannot carry a proxy, and its TCP route needs `cloudflared` on every
-client. Tailscale Funnel can instead publish the forward port as a public TLS endpoint, which
-browsers can use as an **HTTPS proxy** with nothing installed on the client. This is not tested
-by the project; check the Tailscale docs if a step differs.
+The app embeds a Tailscale node (`tsnet`, in `go/tsfunnel.go`; no Tailscale app or CLI needed) and
+publishes both proxies through **Tailscale Funnel**, which gives each a public TLS endpoint:
 
-1. Funnel needs the Tailscale CLI, which the Android app lacks. Install Tailscale inside **Termux**
-   (for example the `tailscale-termux` build from https://github.com/bropines/tailscale-termux-cli,
-   Android 11+) and run `tailscale up`.
-2. In the Tailscale admin console enable **MagicDNS** and **HTTPS certificates**.
-3. In Termux, with the proxy running in the app and the forward proxy enabled:
-   `tailscale funnel --bg --tls-terminated-tcp=443 tcp://localhost:3128`
-   (use your forward port; Funnel only allows public ports 443, 8443 and 10000).
-4. In the client browser, set an HTTPS proxy `https://<phone>.<tailnet>.ts.net:443`. Chrome and
-   Firefox accept this through a PAC file or proxy settings, for example
-   `function FindProxyForURL(url, host) { return "HTTPS <phone>.<tailnet>.ts.net:443"; }`.
-   The browser then asks for the proxy username and password.
+| What | Public address | Goes to |
+| --- | --- | --- |
+| CORS proxy | `https://<machine>.<tailnet>.ts.net/<secret>/` | `127.0.0.1:<CORS port>` |
+| Forward proxy | `https://<machine>.<tailnet>.ts.net:8443` | `127.0.0.1:<forward port>` |
 
-Funnel has non-configurable bandwidth limits. Do not publish the hostname if the proxy password
-is weak.
+Funnel terminates TLS inside the app and passes the decrypted stream to the loopback listeners, so
+the proxies are unchanged and still enforce the secret path and the Basic proxy login.
+
+**One-time setup in the Tailscale admin console** (https://login.tailscale.com/admin):
+
+1. Create a free Tailscale account and enable **MagicDNS** and **HTTPS certificates** (DNS page).
+2. In the access policy (ACL) allow Funnel for your devices, for example
+   `"nodeAttrs": [{"target": ["autogroup:member"], "attr": ["funnel"]}]`.
+
+**In the app:**
+
+1. Switch on **Publish through Tailscale Funnel** in the *Public access* card and choose a machine
+   name (this becomes the first part of the address).
+2. Either paste an auth key (Settings > Keys > Generate auth key; one-time use is fine) or leave it
+   empty. Without a key the card shows a **login link** after Start: open it and sign in. The key
+   is erased from the app as soon as the node is online, and it is never written to the log.
+3. Tap Start. When the chip says **Running** the card shows the public CORS URL and the forward
+   `host:8443`. If the chip says Error, the message says what is missing (usually MagicDNS, HTTPS
+   certificates or the Funnel policy); the app retries every 30 seconds, so just fix it in the console.
+4. Node state is kept in the app's private storage, so the next Start needs no key or login.
+
+**Using the forward proxy from a browser:** it is an *HTTPS proxy* on port 8443. Chrome, Edge and
+Firefox accept a PAC file (the card has a **Copy PAC script** button):
+
+```
+function FindProxyForURL(url, host) { return "HTTPS <machine>.<tailnet>.ts.net:8443"; }
+```
+
+The browser then asks for the forward proxy username and password. For `curl` use
+`curl --proxy https://<machine>.<tailnet>.ts.net:8443 --proxy-user USER:PASS https://ifconfig.me/ip`.
+
+Limits and cautions:
+
+- Funnel only allows the public ports 443, 8443 and 10000 and has non-configurable bandwidth limits.
+- Both proxies are now reachable by anyone who knows the hostname. Keep the secret path long and
+  the forward password strong (the generated 20 characters are fine). Do not use weak passwords.
+- The app turns off Tailscale log uploads (`TS_NO_LOGS_NO_SUPPORT`).
+- The binary is much larger (about 21 MB) because Tailscale is linked into it.
+- WebSockets are not supported by this setup (the CORS proxy strips `Upgrade` headers).
 
 ### Using the forward proxy through Cloudflare Tunnel (needs cloudflared on the client)
 
@@ -164,6 +195,14 @@ Forward proxy test checklist:
 - [ ] With the switch off, nothing listens on the forward port.
 - [ ] A wrong password returns 407.
 - [ ] Stopping the proxy releases both ports.
+
+Tailscale Funnel test checklist:
+
+- [ ] With the switch on and Start tapped, the log shows `tailscale funnel ready: <machine>.<tailnet>.ts.net` and the chip says **Running** (or a login link appears first).
+- [ ] From another network (mobile data on another phone, no VPN) `curl -i https://<machine>.<tailnet>.ts.net/wrong/` returns 404 and `https://<machine>.<tailnet>.ts.net/<secret>/?url=https://ifconfig.me/ip` returns an IP address.
+- [ ] `curl --proxy https://<machine>.<tailnet>.ts.net:8443 --proxy-user USER:PASS https://ifconfig.me/ip` returns an IP address; without `--proxy-user` it returns 407.
+- [ ] A browser using the PAC script asks for the proxy login and then loads pages.
+- [ ] Stop, then Start again: it comes back Running without a key or login link.
 
 ## Test checklist
 

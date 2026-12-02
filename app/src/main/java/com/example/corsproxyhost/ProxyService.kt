@@ -48,6 +48,9 @@ class ProxyService : Service() {
         val fwdPort: Int?,
         val fwdUser: String,
         val fwdPass: String,
+        /** Null when Tailscale publishing is disabled. */
+        val tsHostname: String?,
+        val tsAuthKey: String,
     )
 
     @Volatile
@@ -120,6 +123,17 @@ class ProxyService : Service() {
             }
         }
 
+        var tsHostname: String? = null
+        if (settings.tsEnabled) {
+            if (!AppSettings.isValidTsHostname(settings.tsHostname) ||
+                !AppSettings.isValidTsAuthKey(settings.tsAuthKey)
+            ) {
+                failAndStop("Invalid Tailscale hostname or auth key in settings")
+                return START_NOT_STICKY
+            }
+            tsHostname = settings.tsHostname
+        }
+
         val config = Config(
             port = port,
             secret = secret,
@@ -128,6 +142,8 @@ class ProxyService : Service() {
             fwdPort = fwdPort,
             fwdUser = settings.fwdUser,
             fwdPass = settings.fwdPass,
+            tsHostname = tsHostname,
+            tsAuthKey = settings.tsAuthKey,
         )
         activeConfig = config
 
@@ -154,6 +170,7 @@ class ProxyService : Service() {
         foregroundUp = false
         activeConfig = null
         ProxyHub.setForward(ForwardStatus.Off)
+        ProxyHub.setTailscale(TailscaleStatus.Off)
         if (ProxyHub.state.value !is ProxyState.Error) ProxyHub.setState(ProxyState.Stopped)
         super.onDestroy()
     }
@@ -164,6 +181,7 @@ class ProxyService : Service() {
         ProxyHub.appendLog("[app] $message")
         ProxyHub.setState(ProxyState.Error(message))
         ProxyHub.setForward(ForwardStatus.Off)
+        ProxyHub.setTailscale(TailscaleStatus.Off)
         activeConfig = null
         unregisterBatteryReceiver()
         releaseLocks()
@@ -182,6 +200,7 @@ class ProxyService : Service() {
             releaseLocks()
             ProxyHub.setState(ProxyState.Stopped)
             ProxyHub.setForward(ForwardStatus.Off)
+            ProxyHub.setTailscale(TailscaleStatus.Off)
             activeConfig = null
             foregroundUp = false
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -240,6 +259,11 @@ class ProxyService : Service() {
             env["FWD_USER"] = config.fwdUser
             env["FWD_PASS"] = config.fwdPass
         }
+        if (config.tsHostname != null) {
+            env["TS_HOSTNAME"] = config.tsHostname
+            env["TS_STATE_DIR"] = File(filesDir, "tailscale").absolutePath
+            if (config.tsAuthKey.isNotEmpty()) env["TS_AUTHKEY"] = config.tsAuthKey
+        }
 
         val process = builder.start()
         // Closing this stream makes the proxy exit, so it is kept open for as long as the proxy should run.
@@ -247,13 +271,17 @@ class ProxyService : Service() {
 
         val alive = AtomicBoolean(true)
         setForward(if (config.fwdPort != null) ForwardStatus.Starting else ForwardStatus.Off)
+        ProxyHub.setTailscale(if (config.tsHostname != null) TailscaleStatus.Starting else TailscaleStatus.Off)
 
         val reader = Thread({
             try {
                 process.inputStream.bufferedReader().forEachLine { line ->
                     val safe = mask(line, config)
                     ProxyHub.appendLog(safe)
-                    if (alive.get()) watchForward(safe, config)
+                    if (alive.get()) {
+                        watchForward(safe, config)
+                        watchTailscale(safe, config)
+                    }
                 }
             } catch (ignored: IOException) {
                 // Stream closed because the process ended.
@@ -270,6 +298,7 @@ class ProxyService : Service() {
         } finally {
             alive.set(false)
             setForward(ForwardStatus.Off)
+            ProxyHub.setTailscale(TailscaleStatus.Off)
             withContext(NonCancellable) { terminate(process, stdin) }
         }
     }
@@ -284,6 +313,31 @@ class ProxyService : Service() {
             line.contains("listen tcp 127.0.0.1:$fwdPort") ->
                 setForward(ForwardStatus.Error("Cannot listen on port $fwdPort (already in use?)"))
         }
+    }
+
+    /** Reflects the tailscale lines of the child's output in [ProxyHub.tailscale]. */
+    private fun watchTailscale(line: String, config: Config) {
+        if (config.tsHostname == null) return
+        // Only lines the Go side itself logs: "<date> <time> tailscale ...".
+        val msg = TS_LINE.matchEntire(line)?.groupValues?.get(1) ?: return
+        val status = when {
+            msg.startsWith("tailscale funnel forward ready:") -> {
+                val host = msg.substringAfter("ready:").trim().substringBefore(':')
+                TailscaleStatus.Running(host, forward = true)
+            }
+            msg.startsWith("tailscale funnel ready:") -> {
+                val host = msg.substringAfter("ready:").trim()
+                val previous = ProxyHub.tailscale.value
+                TailscaleStatus.Running(host, forward = previous is TailscaleStatus.Running && previous.forward)
+            }
+            msg.startsWith("tailscale error: forward proxy port") -> return
+            msg.startsWith("tailscale error:") ->
+                TailscaleStatus.Error(msg.substringAfter("tailscale error:").trim())
+            msg.contains("go to: https://") ->
+                TailscaleStatus.NeedsLogin("https://" + msg.substringAfter("go to: https://").trim())
+            else -> return
+        }
+        ProxyHub.setTailscale(status)
     }
 
     private fun setForward(status: ForwardStatus) {
@@ -330,6 +384,7 @@ class ProxyService : Service() {
             if (config.secret.length >= 8) out = out.replace(config.secret, "****")
         }
         if (config.fwdPass.isNotEmpty()) out = out.replace(config.fwdPass, "****")
+        if (config.tsAuthKey.length >= 8) out = out.replace(config.tsAuthKey, "****")
         return out
     }
 
@@ -483,6 +538,7 @@ class ProxyService : Service() {
         private const val STABLE_RUN_MS = 60_000L
         private const val MAX_BACKOFF_SECONDS = 60
         private const val HOT_HYSTERESIS_C = 3
+        private val TS_LINE = Regex("^\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2} (tailscale.*)$")
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(

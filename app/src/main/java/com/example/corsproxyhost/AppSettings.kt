@@ -73,12 +73,26 @@ class AppSettings(context: Context) {
         if (!sp.contains(KEY_FWD_PASS)) fwdPass = generatePassword()
     }
 
+    var tsEnabled: Boolean
+        get() = sp.getBoolean(KEY_TS_ENABLED, false)
+        set(value) = sp.edit().putBoolean(KEY_TS_ENABLED, value).apply()
+
+    var tsHostname: String
+        get() = sp.getString(KEY_TS_HOSTNAME, DEFAULT_TS_HOSTNAME) ?: DEFAULT_TS_HOSTNAME
+        set(value) = sp.edit().putString(KEY_TS_HOSTNAME, value).apply()
+
+    /** Optional one-time Tailscale auth key; cleared once the node is online. */
+    var tsAuthKey: String
+        get() = sp.getString(KEY_TS_AUTH_KEY, "") ?: ""
+        set(value) = sp.edit().putString(KEY_TS_AUTH_KEY, value).apply()
+
     companion object {
         const val DEFAULT_PORT = "8080"
         const val DEFAULT_DNS = "1.1.1.1:53"
         const val DEFAULT_FWD_PORT = "3128"
         const val DEFAULT_FWD_USER = "proxy"
         const val DEFAULT_TEMP_THRESHOLD = 45
+        const val DEFAULT_TS_HOSTNAME = "cors-proxy-phone"
 
         private const val KEY_PORT = "port"
         private const val KEY_SECRET = "secret_path"
@@ -94,6 +108,9 @@ class AppSettings(context: Context) {
         private const val KEY_FWD_PORT = "fwd_port"
         private const val KEY_FWD_USER = "fwd_user"
         private const val KEY_FWD_PASS = "fwd_pass"
+        private const val KEY_TS_ENABLED = "ts_enabled"
+        private const val KEY_TS_HOSTNAME = "ts_hostname"
+        private const val KEY_TS_AUTH_KEY = "ts_auth_key"
 
         private const val PASSWORD_CHARS =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
@@ -103,6 +120,7 @@ class AppSettings(context: Context) {
 
         private val SECRET_REGEX = Regex("^[A-Za-z0-9_-]+$")
         private val USER_REGEX = Regex("^[A-Za-z0-9._-]+$")
+        private val HOSTNAME_REGEX = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
         fun generateSecret(): String {
             val bytes = ByteArray(12)
@@ -128,6 +146,12 @@ class AppSettings(context: Context) {
             value.length >= MIN_PASSWORD_LENGTH && value.all { isPasswordChar(it) }
 
         fun isValidUser(value: String): Boolean = USER_REGEX.matches(value)
+
+        /** A single lowercase DNS label, as used for the Tailscale machine name. */
+        fun isValidTsHostname(value: String): Boolean = HOSTNAME_REGEX.matches(value)
+
+        /** Auth keys are optional; when present they must be printable ASCII without spaces. */
+        fun isValidTsAuthKey(value: String): Boolean = value.all { isPasswordChar(it) }
 
         /** Returns the port if it is a usable unprivileged port, otherwise null. */
         fun parsePort(value: String): Int? {

@@ -22,6 +22,18 @@ sealed interface ForwardStatus {
     data class Error(val message: String) : ForwardStatus
 }
 
+/**
+ * Status of the optional Tailscale Funnel publishing. Independent of the other states.
+ * [Running.forward] is true when the forward proxy is also published (port 8443).
+ */
+sealed interface TailscaleStatus {
+    data object Off : TailscaleStatus
+    data object Starting : TailscaleStatus
+    data class NeedsLogin(val url: String) : TailscaleStatus
+    data class Running(val host: String, val forward: Boolean) : TailscaleStatus
+    data class Error(val message: String) : TailscaleStatus
+}
+
 data class BatteryInfo(val tempC: Float, val level: Int) {
     companion object {
         fun from(intent: Intent): BatteryInfo? {
@@ -54,6 +66,13 @@ object ProxyHub {
 
     fun setForward(value: ForwardStatus) {
         _forward.value = value
+    }
+
+    private val _tailscale = MutableStateFlow<TailscaleStatus>(TailscaleStatus.Off)
+    val tailscale: StateFlow<TailscaleStatus> = _tailscale.asStateFlow()
+
+    fun setTailscale(value: TailscaleStatus) {
+        _tailscale.value = value
     }
 
     fun appendLog(line: String) {
