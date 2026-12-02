@@ -3,19 +3,24 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"os"
+	"reflect"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"tailscale.com/envknob"
 	// Interface discovery and DNS for raw binaries inside the Android app sandbox.
 	_ "tailscale.com/feature/androidbin"
+	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/tsnet"
 )
 
@@ -112,23 +117,25 @@ func startFunnel(srv *tsnet.Server) error {
 
 	// Fetch the HTTPS certificate now instead of during the first browser
 	// request, so a failure is visible here and the first request is fast.
-	lc, err := srv.LocalClient()
+	lb, err := backendOf(srv)
 	if err != nil {
 		return err
 	}
+	certs := &certSource{lb: lb, domain: domains[0]}
 	log.Println("tailscale: requesting HTTPS certificate for", domains[0], "(the first time can take a minute)")
 	certCtx, certCancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer certCancel()
-	if _, _, err := lc.CertPair(certCtx, domains[0]); err != nil {
+	if _, err := certs.get(certCtx); err != nil {
 		return fmt.Errorf("HTTPS certificate for %s: %w", domains[0], err)
 	}
 	log.Println("tailscale: HTTPS certificate ready")
+	tlsOpt := tsnet.FunnelTLSConfig(&tls.Config{GetCertificate: certs.getCertificate})
 
 	corsAddr := os.Getenv("ADDR")
 	if corsAddr == "" {
 		corsAddr = "127.0.0.1:8080"
 	}
-	l, err := srv.ListenFunnel("tcp", ":443")
+	l, err := srv.ListenFunnel("tcp", ":443", tlsOpt)
 	if err != nil {
 		return err
 	}
@@ -137,7 +144,7 @@ func startFunnel(srv *tsnet.Server) error {
 
 	fwdAddr := os.Getenv("FWD_ADDR")
 	if fwdAddr != "" && os.Getenv("FWD_USER") != "" && os.Getenv("FWD_PASS") != "" {
-		fl, err := srv.ListenFunnel("tcp", ":8443")
+		fl, err := srv.ListenFunnel("tcp", ":8443", tlsOpt)
 		if err != nil {
 			log.Println("tailscale error: forward proxy port 8443:", err)
 		} else {
@@ -146,6 +153,59 @@ func startFunnel(srv *tsnet.Server) error {
 		}
 	}
 	return nil
+}
+
+// backendOf returns tsnet's LocalBackend. tsnet serves certificates through
+// the local API, whose cert handler is not compiled for GOOS=android, so on
+// Android we call the backend's certificate code directly.
+func backendOf(srv *tsnet.Server) (*ipnlocal.LocalBackend, error) {
+	f := reflect.ValueOf(srv).Elem().FieldByName("lb")
+	if !f.IsValid() || f.Type() != reflect.TypeOf((*ipnlocal.LocalBackend)(nil)) {
+		return nil, errors.New("unsupported tsnet version: no LocalBackend field")
+	}
+	lb := *(**ipnlocal.LocalBackend)(unsafe.Pointer(f.UnsafeAddr()))
+	if lb == nil {
+		return nil, errors.New("tsnet backend not started")
+	}
+	return lb, nil
+}
+
+// certSource hands out the node's HTTPS certificate, cached in memory and
+// refreshed through the backend (which renews it before it expires).
+type certSource struct {
+	lb     *ipnlocal.LocalBackend
+	domain string
+
+	mu      sync.Mutex
+	cert    *tls.Certificate
+	fetched time.Time
+}
+
+func (c *certSource) get(ctx context.Context) (*tls.Certificate, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cert != nil && time.Since(c.fetched) < time.Hour {
+		return c.cert, nil
+	}
+	pair, err := c.lb.GetCertPEM(ctx, c.domain)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := tls.X509KeyPair(pair.CertPEM, pair.KeyPEM)
+	if err != nil {
+		return nil, err
+	}
+	c.cert, c.fetched = &cert, time.Now()
+	return c.cert, nil
+}
+
+func (c *certSource) getCertificate(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if hi.ServerName != "" && !strings.EqualFold(strings.TrimSuffix(hi.ServerName, "."), c.domain) {
+		return nil, fmt.Errorf("unexpected server name %q", hi.ServerName)
+	}
+	ctx, cancel := context.WithTimeout(hi.Context(), 2*time.Minute)
+	defer cancel()
+	return c.get(ctx)
 }
 
 type funnelError string
