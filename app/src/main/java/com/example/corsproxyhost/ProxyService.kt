@@ -322,7 +322,7 @@ class ProxyService : Service() {
         }
     }
 
-    /** Replaces the secret path with "/****" and the forward proxy password with "****". */
+    // Replaces the secret path with a masked form and the forward proxy password with asterisks.
     private fun mask(line: String, config: Config): String {
         var out = line
         if (config.secret.isNotEmpty()) {
