@@ -165,6 +165,14 @@ Limits and cautions:
 - The binary is much larger (about 21 MB) because Tailscale is linked into it.
 - WebSockets are not supported by this setup (the CORS proxy strips `Upgrade` headers).
 
+SSL errors on the public URL: before saying "funnel ready" the app now fetches the HTTPS
+certificate and logs `tailscale: requesting HTTPS certificate ...` then
+`tailscale: HTTPS certificate ready`. If it fails you will see
+`tailscale error: HTTPS certificate for ...: <reason>` (retried every 30 s). Typical causes:
+HTTPS Certificates not enabled on the DNS page of the admin console, the phone cannot reach
+Let's Encrypt, or Let's Encrypt rate limits. Failed browser handshakes are logged as
+`tailscale: TLS handshake failed: ...`. The first certificate can take a minute or two.
+
 ### Using the forward proxy through Cloudflare Tunnel (needs cloudflared on the client)
 
 A normal Cloudflare Tunnel route (service type **HTTP**) will **not** work for a forward proxy,

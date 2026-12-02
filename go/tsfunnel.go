@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/envknob"
@@ -108,6 +110,20 @@ func startFunnel(srv *tsnet.Server) error {
 		return errNoDomains
 	}
 
+	// Fetch the HTTPS certificate now instead of during the first browser
+	// request, so a failure is visible here and the first request is fast.
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return err
+	}
+	log.Println("tailscale: requesting HTTPS certificate for", domains[0], "(the first time can take a minute)")
+	certCtx, certCancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer certCancel()
+	if _, _, err := lc.CertPair(certCtx, domains[0]); err != nil {
+		return fmt.Errorf("HTTPS certificate for %s: %w", domains[0], err)
+	}
+	log.Println("tailscale: HTTPS certificate ready")
+
 	corsAddr := os.Getenv("ADDR")
 	if corsAddr == "" {
 		corsAddr = "127.0.0.1:8080"
@@ -149,8 +165,28 @@ func serveBridge(l net.Listener, target string) {
 	}
 }
 
+var lastTLSLog atomic.Int64
+
+// logTLSFailure reports failed handshakes, at most once every 10 seconds
+// because anyone on the internet can open a connection to a Funnel port.
+func logTLSFailure(err error) {
+	now := time.Now().Unix()
+	last := lastTLSLog.Load()
+	if now-last >= 10 && lastTLSLog.CompareAndSwap(last, now) {
+		log.Println("tailscale: TLS handshake failed:", err)
+	}
+}
+
 func bridge(c net.Conn, target string) {
 	defer c.Close()
+	if tc, ok := c.(*tls.Conn); ok {
+		tc.SetDeadline(time.Now().Add(20 * time.Second))
+		if err := tc.Handshake(); err != nil {
+			logTLSFailure(err)
+			return
+		}
+		tc.SetDeadline(time.Time{})
+	}
 	b, err := net.DialTimeout("tcp", target, 5*time.Second)
 	if err != nil {
 		return
