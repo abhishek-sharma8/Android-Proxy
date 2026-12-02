@@ -112,6 +112,27 @@ link-local and CGNAT addresses.
   `curl -x http://USER:PASS@127.0.0.1:3128 https://ifconfig.me/ip` from Termux or `adb shell`.
 - To reach it from elsewhere you need a separate tunnel that supports CONNECT; the app has none.
 
+### Using the forward proxy through Cloudflare Tunnel
+
+A normal Cloudflare Tunnel route (service type **HTTP**) will **not** work for a forward proxy,
+and neither will PocketHost's port proxy: both are HTTP reverse proxies. Browsers and `curl` send
+`CONNECT host:443` (or an absolute-URI request) to a proxy, and Cloudflare's edge and a path-based
+reverse proxy do not forward that. The Self test passes because it talks to the port directly on
+the phone.
+
+What works is a **TCP** route plus `cloudflared` on the client:
+
+1. In Cloudflare Zero Trust, open your tunnel (the same one PocketHost uses, or a new one running
+   `cloudflared` on the phone) and add a route: subdomain `proxy`, your domain, service type
+   **TCP**, URL `localhost:3128` (the forward port). It must be a separate hostname from the
+   HTTP route.
+2. On the computer that wants to use the proxy, install `cloudflared` and run:
+   `cloudflared access tcp --hostname proxy.example.com --url 127.0.0.1:3128`
+3. Point the browser or `curl` at `127.0.0.1:3128` with the username and password, for example
+   `curl -x http://USER:PASS@127.0.0.1:3128 https://ifconfig.me/ip`.
+
+The proxy password still protects the port, so do not publish the hostname without it.
+
 Forward proxy test checklist:
 
 - [ ] With the switch on, the log shows `forward proxy listening on 127.0.0.1:3128` and the chip says **Running**.
