@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -44,9 +45,12 @@ func init() {
 }
 
 func runFunnel(host string) {
-	// main() lowers the memory limit for the bare proxies; tsnet needs more.
+	// main() lowers the memory limit and thread count for the bare proxies;
+	// tsnet's userspace WireGuard and TCP stack need more.
 	time.Sleep(time.Second)
-	debug.SetMemoryLimit(192 << 20)
+	debug.SetMemoryLimit(256 << 20)
+	debug.SetGCPercent(100)
+	runtime.GOMAXPROCS(min(runtime.NumCPU(), 4))
 
 	if dns := os.Getenv("DNS"); dns != "" {
 		net.DefaultResolver = &net.Resolver{
@@ -141,6 +145,7 @@ func startFunnel(srv *tsnet.Server) error {
 	}
 	go serveBridge(l, corsAddr)
 	log.Println("tailscale funnel ready:", domains[0])
+	go watchPaths(srv)
 
 	fwdAddr := os.Getenv("FWD_ADDR")
 	if fwdAddr != "" && os.Getenv("FWD_USER") != "" && os.Getenv("FWD_PASS") != "" {
@@ -206,6 +211,47 @@ func (c *certSource) getCertificate(hi *tls.ClientHelloInfo) (*tls.Certificate, 
 	ctx, cancel := context.WithTimeout(hi.Context(), 2*time.Minute)
 	defer cancel()
 	return c.get(ctx)
+}
+
+// watchPaths logs, while traffic flows, how it reaches the peers (direct UDP,
+// peer relay or DERP relay) and the rate, to explain slow transfers.
+func watchPaths(srv *tsnet.Server) {
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return
+	}
+	type counters struct{ rx, tx int64 }
+	prev := map[string]counters{}
+	const every = 10 * time.Second
+	for range time.Tick(every) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		st, err := lc.Status(ctx)
+		cancel()
+		if err != nil {
+			continue
+		}
+		for key, p := range st.Peer {
+			k := key.String()
+			cur := counters{p.RxBytes, p.TxBytes}
+			old := prev[k]
+			prev[k] = cur
+			moved := (cur.rx - old.rx) + (cur.tx - old.tx)
+			if old == (counters{}) || moved < 256<<10 {
+				continue
+			}
+			path := "none"
+			switch {
+			case p.CurAddr != "":
+				path = "direct"
+			case p.PeerRelay != "":
+				path = "peer relay"
+			case p.Relay != "":
+				path = "DERP relay " + p.Relay
+			}
+			mbps := float64(moved) * 8 / every.Seconds() / 1e6
+			log.Printf("tailscale: traffic path=%s rate=%.1f Mbit/s", path, mbps)
+		}
+	}
 }
 
 type funnelError string
