@@ -112,7 +112,29 @@ link-local and CGNAT addresses.
   `curl -x http://USER:PASS@127.0.0.1:3128 https://ifconfig.me/ip` from Termux or `adb shell`.
 - To reach it from elsewhere you need a separate tunnel that supports CONNECT; the app has none.
 
-### Using the forward proxy through Cloudflare Tunnel
+### Using the forward proxy from a browser with no client install (Tailscale Funnel)
+
+Cloudflare's HTTP routes cannot carry a proxy, and its TCP route needs `cloudflared` on every
+client. Tailscale Funnel can instead publish the forward port as a public TLS endpoint, which
+browsers can use as an **HTTPS proxy** with nothing installed on the client. This is not tested
+by the project; check the Tailscale docs if a step differs.
+
+1. Funnel needs the Tailscale CLI, which the Android app lacks. Install Tailscale inside **Termux**
+   (for example the `tailscale-termux` build from https://github.com/bropines/tailscale-termux-cli,
+   Android 11+) and run `tailscale up`.
+2. In the Tailscale admin console enable **MagicDNS** and **HTTPS certificates**.
+3. In Termux, with the proxy running in the app and the forward proxy enabled:
+   `tailscale funnel --bg --tls-terminated-tcp=443 tcp://localhost:3128`
+   (use your forward port; Funnel only allows public ports 443, 8443 and 10000).
+4. In the client browser, set an HTTPS proxy `https://<phone>.<tailnet>.ts.net:443`. Chrome and
+   Firefox accept this through a PAC file or proxy settings, for example
+   `function FindProxyForURL(url, host) { return "HTTPS <phone>.<tailnet>.ts.net:443"; }`.
+   The browser then asks for the proxy username and password.
+
+Funnel has non-configurable bandwidth limits. Do not publish the hostname if the proxy password
+is weak.
+
+### Using the forward proxy through Cloudflare Tunnel (needs cloudflared on the client)
 
 A normal Cloudflare Tunnel route (service type **HTTP**) will **not** work for a forward proxy,
 and neither will PocketHost's port proxy: both are HTTP reverse proxies. Browsers and `curl` send
