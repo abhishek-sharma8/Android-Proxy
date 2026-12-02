@@ -1,0 +1,132 @@
+name: Build debug APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      JNILIBS_DIR: app/src/main/jniLibs/arm64-v8a
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # Plan A: cgo build with the Android NDK toolchain.
+      - name: Build proxy (Plan A, cgo + NDK)
+        id: plan_a
+        continue-on-error: true
+        working-directory: go
+        env:
+          CGO_ENABLED: '1'
+          GOOS: android
+          GOARCH: arm64
+        run: |
+          set -euo pipefail
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          export CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          test -x "$CC"
+          mkdir -p "../$JNILIBS_DIR"
+          go build -ldflags="-s -w" -o "../$JNILIBS_DIR/libcorsproxy.so" .
+
+      # Plan B: pure Go build with embedded fallback root certificates.
+      - name: Build proxy (Plan B fallback, CGO disabled)
+        if: steps.plan_a.outcome == 'failure'
+        working-directory: go
+        env:
+          CGO_ENABLED: '0'
+          GOOS: android
+          GOARCH: arm64
+        run: |
+          set -euo pipefail
+          echo "::warning::Plan A failed, falling back to Plan B (CGO_ENABLED=0)"
+          rm -f "../$JNILIBS_DIR/libcorsproxy.so"
+          mkdir -p "../$JNILIBS_DIR"
+          go get golang.org/x/crypto@v0.31.0
+          go mod tidy
+          go build -tags plan_b -ldflags="-s -w" -o "../$JNILIBS_DIR/libcorsproxy.so" .
+
+      - name: Verify proxy binary is an aarch64 ELF
+        run: |
+          set -euo pipefail
+          f="$JNILIBS_DIR/libcorsproxy.so"
+          ls -l "$f"
+          file "$f"
+          file "$f" | grep -q 'ELF 64-bit' 
+          file "$f" | grep -q 'ARM aarch64'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corsproxy-host-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Gradle reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-reports
+          path: |
+            app/build/reports
+            build/reports
+          if-no-files-found: warn
+
+  # Publishes the APK as a GitHub Release: a rolling "latest" pre-release for
+  # pushes to main, and a normal versioned release for tags like v1.0.0.
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: corsproxy-host-apk
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mv dist/app-debug.apk dist/corsproxy-host-debug.apk
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF_NAME}"
+            gh release create "$tag" dist/corsproxy-host-debug.apk \
+              --title "CORS Proxy Host $tag" \
+              --notes "Debug APK built from $GITHUB_SHA."
+          else
+            tag="latest"
+            gh release delete "$tag" --cleanup-tag --yes || true
+            gh release create "$tag" dist/corsproxy-host-debug.apk \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --title "Latest build" \
+              --notes "Debug APK built from commit $GITHUB_SHA (run #$GITHUB_RUN_NUMBER)."
+          fi
